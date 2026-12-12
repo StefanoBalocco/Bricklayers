@@ -182,7 +182,7 @@ The original implementations have been consolidated into a single script, with a
 
 ### G-code processing and reliability
 
-- Shared parsing and tracking of modal coordinates, feed rates and absolute or relative extrusion, including coordinate resets.
+- Shared semantic parser for both the lightweight metadata pass and the full event stream, including modal coordinates, feed rates and absolute or relative extrusion.
 - Automatic detection of modal extrusion semantics from the input file.
 - Independent representation of nominal layer planes and actual three-dimensional deposition coordinates, including variable layer heights and non-planar paths.
 - Layer metadata and source path geometry determine each transformation’s applicability.
@@ -198,9 +198,9 @@ The processor performs an initial metadata scan followed by geometry processing 
 - Removal of NumPy and other mandatory external dependencies.
 - Direct state updates without reparsing generated G-code.
 - Copy-on-write state snapshots shared between consecutive events.
-- Lightweight metadata scanning without unnecessary event allocation.
-- Cached perimeter geometry and spatial indexes.
-- Separation of adjacency detection from zigzag generation.
+- Lightweight metadata scanning reuses state and event objects; full parsing retains copy-on-write snapshots.
+- Shared sparse segment index for contour and deposited-bead geometry.
+- Cached contour relationships for perimeter numbering and zigzag pairing, with separate acceptance criteria.
 - Adaptive curve segmentation based on geometric error, with explicit handling of waveform corners and discontinuities.
 - Removal of redundant modal coordinates and merging of compatible collinear generated movements.
 - Compensation for accumulated extrusion rounding errors.
@@ -209,6 +209,8 @@ The processor performs an initial metadata scan followed by geometry processing 
 ### Geometric processing
 
 - Perimeters are classified by their geometric relationship to neighbouring contours.
+- Shared three-dimensional motion segments carry original Z and extrusion progress through geometry, travel and wiping.
+- Local offset proposals, geometric limits, extrusion metering and motion generation use a common planning pipeline.
 - Perimeter reordering is automatic when the geometry and travel/retraction constraints permit it. Travel, retraction, unretraction and wiping are reconstructed when necessary.
 - Verified 100% infill is automatically eligible for brick layer staggering when its paths form compatible adjacent, nested closed rings.
 - Local coverage maps help determine whether material can be raised without extending beyond the supported geometry of the next layer.
@@ -281,7 +283,13 @@ Coordinate phase, local flow, nozzle clearance and volumetric flow limits with t
 
 ## Testing and experimental status
 
-Development validation includes synthetic G-code regression tests and an excerpt of real PrusaSlicer output published by GeekDetour. Regression tests cover modal state handling, firmware detection, mode composition, extrusion, arc movements, layer exclusion, geometric transformations, travel clearance and file integrity.
+Run the regression suite from the repository root:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Development validation includes synthetic G-code regression tests and a [two-layer excerpt](https://github.com/GeekDetour/BrickLayers/blob/59e581e364/sample_gcode/Sample_BrickLayersChallengeSimple_5walls.gcode#L925-L1176) of PrusaSlicer output published by GeekDetour, with reconstructed initial state and configuration metadata. Regression tests cover modal state handling, firmware detection, mode composition, extrusion, arc movements, layer exclusion, geometric transformations, travel clearance and file integrity.
 
 The processing pipeline handles single-tool, layer-by-layer G-code with linear and supported XY-plane circular moves, including existing non-planar paths. Regression tests also cover sequential processing and preservation of previously transformed paths. Collision and nozzle clearance checks use estimated deposition geometry. Binary conversion tests use simulated `pybgcode` bindings.
 

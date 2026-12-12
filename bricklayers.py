@@ -120,9 +120,14 @@ class State:
     f: float | None = None
     xyz_absolute: bool = True
     e_absolute: bool = True
-    e_override: bool = False
     klipper_force_relative: bool = False
     tool: int = 0
+
+    def copy_from(self, other):
+        (self.x,self.y,self.z,self.e,self.f,self.xyz_absolute,self.e_absolute,
+         self.klipper_force_relative,self.tool) = (
+         other.x,other.y,other.z,other.e,other.f,other.xyz_absolute,other.e_absolute,
+         other.klipper_force_relative,other.tool)
 
     def changes(self, cmd):
         return cmd.code in ('G90','G91','M82','M83','G92','G28','G0','G1','G2','G3') or cmd.code.startswith('T')
@@ -137,14 +142,12 @@ class State:
                 self.e_absolute = self.xyz_absolute and not self.klipper_force_relative
             else:
                 self.e_absolute = self.xyz_absolute
-                self.e_override = False
         elif c in ('M82', 'M83'):
             if flavor == 'klipper':
                 self.klipper_force_relative = c == 'M83'
                 self.e_absolute = self.xyz_absolute and not self.klipper_force_relative
             else:
                 self.e_absolute = c == 'M82'
-                self.e_override = True
         elif c == 'G92':
             for k in 'XYZE':
                 if k in a:
@@ -270,20 +273,8 @@ class Event:
         return (self.linear or self.arc is not None) and self.de > EPS and self.xylen > EPS and 'E' in self.cmd.args
 
     @property
-    def flat(self):
-        return close(self.before.z, self.after.z)
-
-    @property
     def plain(self):
         return self.linear and not (self.cmd.args.keys() - MOTION_AXES)
-
-    @property
-    def travel(self):
-        return self.plain and self.xylen > EPS and 'E' not in self.cmd.args and self.flat
-
-    @property
-    def wall_move(self):
-        return self.plain and self.deposits and self.flat and self.feature in INNER and not self.wipe
 
 
 @dataclass(slots=True)
@@ -298,10 +289,6 @@ class LayerInfo:
     nominal_stamp: float | None = None
     z_min: float = math.inf
     z_max: float = -math.inf
-
-    @property
-    def nonplanar(self):
-        return self.deposited and (self.z_max-self.z_min > .002 or not close(self.z_min,self.z,.002))
 
 
 @dataclass(slots=True)
@@ -367,43 +354,50 @@ def records(src: TextIO, selected_style: str | None = None):
         yield new_layer, cmd, feature, n, wiping
 
 
-def events(src: TextIO, flavor: str, selected_style: str | None = None):
-    """Copy-on-write snapshots: adjacent events share immutable-by-convention states."""
+def parse(src: TextIO, flavor: str | None, *, light=False, selected_style=None):
+    """Interpret each command once. Light events and their states are borrowed
+    until the next iteration; full events own copy-on-write snapshots."""
     state = State()
+    alternate = State() if flavor is None else None
+    flavor = flavor or 'marlin'
+    previous = State() if light else None
+    event = Event(Command(''),state,state,None,0) if light else None
     for new_layer, cmd, feature, n, wiping in records(src, selected_style):
         before = state
         if state.changes(cmd):
-            state = replace(state)
+            if light:
+                previous.copy_from(state)
+                before = previous
+            else:
+                state = replace(state)
             state.apply(cmd, flavor)
-        yield new_layer, Event(cmd, before, state, feature, n, wiping, arc_for(cmd,before,state))
+        if alternate is not None:
+            if cmd.code in ('G90','G91','M82','M83'):
+                alternate.apply(cmd,'klipper')
+            elif cmd.code in ('G0','G1','G2','G3') and 'E' in cmd.args and state.e_absolute != alternate.e_absolute:
+                raise GCodeError(f'Line {n}: ambiguous extrusion semantics without firmware metadata in the input G-code')
+        arc = arc_for(cmd,before,state)
+        if light:
+            event.cmd,event.before,event.after,event.feature,event.line,event.wipe,event.arc = cmd,before,state,feature,n,wiping,arc
+        else:
+            event = Event(cmd,before,state,feature,n,wiping,arc)
+        yield new_layer,event
 
 
 def scan(src, opts):
     meta = Metadata()
     layer = None
     active = False
-    state = State()
-    # When metadata is absent, prove that both supported dialects agree
-    # on every extrusion command, rather than silently guessing.
-    alternate = State() if opts.gcode_flavor is None else None
-    flavor = opts.gcode_flavor or 'marlin'
-    for new_layer, cmd, feature, line, wiping in records(src):
-        raw, c = cmd.raw, cmd.code
-        x, y, z, e, tool = state.x, state.y, state.z, state.e, state.tool
+    for new_layer, ev in parse(src,opts.gcode_flavor,light=True):
+        cmd,feature,line,wiping = ev.cmd,ev.feature,ev.line,ev.wipe
+        raw,c = cmd.raw,cmd.code
+        state=ev.after; z=ev.before.z; tool=ev.before.tool
         if raw.lstrip().startswith(STAMP):
             run=read_run(raw.lstrip())
             if run is not None:meta.history.append(run)
         setting = SETTING.match(raw.strip())
         if setting:
             meta.settings[setting[1].lower()] = setting[2]
-        old = replace(state) if c in ('G2','G3') else None
-        state.apply(cmd, flavor)
-        if alternate is not None:
-            if c in ('G90','G91','M82','M83'):
-                alternate.apply(cmd,'klipper')
-            elif c in ('G0','G1','G2','G3') and 'E' in cmd.args and state.e_absolute != alternate.e_absolute:
-                raise GCodeError(f'Line {line}: ambiguous extrusion semantics without firmware metadata in the input G-code')
-        arc = arc_for(cmd,old,state) if old is not None else None
         if new_layer:
             if meta.marker_style is None:
                 meta.marker_style = marker_style(raw)
@@ -449,9 +443,7 @@ def scan(src, opts):
             raise GCodeError(f'Line {line}: unsupported state-changing macro')
         if c.startswith('T') and c[1:].isdigit():
             meta.tools.add(state.tool)
-        if (layer is not None and feature and not wiping and c in ('G0','G1','G2','G3') and cmd.simple
-                and 'E' in cmd.args and state.e-e > EPS and None not in (x,y,state.x,state.y)
-                and (arc is not None or math.hypot(state.x-x,state.y-y)>EPS)):
+        if layer is not None and feature and not wiping and ev.deposits:
             meta.tools.add(tool)
             if z is None or state.z is None:
                 raise GCodeError(f'Line {line}: unknown Z at extrusion')
@@ -520,8 +512,8 @@ def scan(src, opts):
                   meta.configured_height, meta.height_source)
         if any(not close(l.height, meta.configured_height, .005) for l in printable[1:]):
             LOG.info('Variable layer heights detected; using actual Z differences')
-    if alternate is not None:
-        opts.gcode_flavor = flavor
+    if opts.gcode_flavor is None:
+        opts.gcode_flavor = 'marlin'
         LOG.debug('No firmware metadata; Marlin and Klipper extrusion semantics agree on this input')
     return meta
 
@@ -529,7 +521,7 @@ def scan(src, opts):
 def layer_batches(src, opts, meta):
     def indexed():
         index = -1
-        for new_layer, ev in events(src, opts.gcode_flavor, meta.marker_style):
+        for new_layer, ev in parse(src, opts.gcode_flavor, selected_style=meta.marker_style):
             if new_layer:
                 index += 1
             yield index, ev
@@ -796,13 +788,46 @@ def contains_bounds(outer, inner):
             outer[2] >= inner[2]-EPS and outer[3] >= inner[3]-EPS)
 
 
+class SegmentIndex:
+    """Sparse XY grid; index long segments through bounded subsegments."""
+    def __init__(self,cell):
+        self.cell=cell
+        self.grid=defaultdict(list)
+
+    def add(self,j,a,b):
+        cell=self.cell
+        steps=max(1,math.ceil(math.dist(a,b)/cell))
+        if steps>100000: raise GCodeError('Excessively long segment for spatial index')
+        for k in range(steps):
+            t,u=k/steps,(k+1)/steps
+            x,y=a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t
+            X,Y=a[0]+(b[0]-a[0])*u,a[1]+(b[1]-a[1])*u
+            for ix in range(math.floor(min(x,X)/cell),math.floor(max(x,X)/cell)+1):
+                for iy in range(math.floor(min(y,Y)/cell),math.floor(max(y,Y)/cell)+1):
+                    bucket=self.grid[ix,iy]
+                    if not bucket or bucket[-1]!=j: bucket.append(j)
+
+    def cells(self,x0,y0,x1,y1):
+        seen=set()
+        for ix in range(x0,x1+1):
+            for iy in range(y0,y1+1):
+                for j in self.grid.get((ix,iy),()):
+                    if j not in seen:
+                        seen.add(j);yield j
+
+    def candidates(self,a,b):
+        cell=self.cell
+        yield from self.cells(math.floor(min(a[0],b[0])/cell),math.floor(min(a[1],b[1])/cell),
+                              math.floor(max(a[0],b[0])/cell),math.floor(max(a[1],b[1])/cell))
+
+
 class ContourIndex:
     """Index a closed polyline for local geometric pairing (PR #68)."""
     def __init__(self, points, cell):
         self.points = points
         self.cell = cell
         self.edges = []
-        self.grid = defaultdict(list)
+        self.spatial = SegmentIndex(cell)
         self.rows = defaultdict(list)
         self.length = 0.0
         self.ends = []
@@ -815,20 +840,7 @@ class ContourIndex:
             self.edges.append((a,b,self.length,length))
             self.length += length
             self.ends.append(self.length)
-            # Traverse long segments using short subsegments instead of filling
-            # their complete bounding box (which can be quadratic in length).
-            steps = max(1, math.ceil(length/cell))
-            if steps > 100000:
-                raise GCodeError('Excessively long contour edge')
-            for k in range(steps):
-                t,u = k/steps,(k+1)/steps
-                x0,y0 = a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t
-                x1,y1 = a[0]+(b[0]-a[0])*u,a[1]+(b[1]-a[1])*u
-                for ix in range(math.floor(min(x0,x1)/cell),math.floor(max(x0,x1)/cell)+1):
-                    for iy in range(math.floor(min(y0,y1)/cell),math.floor(max(y0,y1)/cell)+1):
-                        bucket = self.grid[ix,iy]
-                        if not bucket or bucket[-1] != j:
-                            bucket.append(j)
+            self.spatial.add(j,a,b)
             for iy in range(math.floor(min(a[1],b[1])/cell),math.floor(max(a[1],b[1])/cell)+1):
                 self.rows[iy].append(j)
 
@@ -847,17 +859,10 @@ class ContourIndex:
         if p in self.projections:
             return self.projections[p]
         ix,iy = (math.floor(v/self.cell) for v in p)
-        candidates = set()
-        for x in range(ix-1,ix+2):
-            for y in range(iy-1,iy+2):
-                candidates.update(self.grid.get((x,y),()))
         best = None
-        for j in sorted(candidates):
+        for j in sorted(self.spatial.cells(ix-1,iy-1,ix+1,iy+1)):
             a,b,offset,length = self.edges[j]
-            dx,dy = b[0]-a[0],b[1]-a[1]
-            t = max(0.,min(1.,((p[0]-a[0])*dx+(p[1]-a[1])*dy)/(length*length)))
-            q = (a[0]+dx*t,a[1]+dy*t)
-            d = math.dist(p,q)
+            d,q,t = project_segment(p,a,b,length*length)
             if best is None or d < best[0]:
                 best = (d,q,offset+length*t)
         self.projections[p] = best
@@ -879,10 +884,7 @@ class ContourIndex:
 
     def crosses(self,p,q):
         """Reject connector intersections in its interior, including overlaps."""
-        candidates = set()
-        for ix in range(math.floor(min(p[0],q[0])/self.cell),math.floor(max(p[0],q[0])/self.cell)+1):
-            for iy in range(math.floor(min(p[1],q[1])/self.cell),math.floor(max(p[1],q[1])/self.cell)+1):
-                candidates.update(self.grid.get((ix,iy),()))
+        candidates = self.spatial.candidates(p,q)
         dx,dy = q[0]-p[0],q[1]-p[1]
         d2 = dx*dx+dy*dy
         if d2 <= EPS*EPS:
@@ -929,21 +931,39 @@ class PairedContours:
         return result
 
 
-def wall_adjacency(w1,w2,opts):
-    if not w1.closed or not w2.closed or any(e.after.f is None for e in w1.moves+w2.moves):
+@dataclass(slots=True)
+class ContourRelation:
+    inner: PrintPath
+    outer: PrintPath
+    gap: float
+
+    def index(self,outer=True,oriented=False):
+        path=self.outer if outer else self.inner
+        return path.index(self.gap,outer and oriented and self.inner.area*self.outer.area<0)
+
+    @staticmethod
+    def probes(index,points):
+        for pt in points:
+            yield index.inside(pt),index.project(pt)
+
+
+def contour_relation(w1,w2,opts):
+    if not w1.closed or not w2.closed or min(abs(w1.area),abs(w2.area))<=EPS:
         return None
-    if min(abs(w1.area),abs(w2.area))<=EPS:
-        return None
-    swapped = abs(w1.area)>=abs(w2.area)
-    inner,outer = (w2,w1) if swapped else (w1,w2)
-    if not contains_bounds(outer.bbox,inner.bbox):
-        return None
-    li,lo = inner.length,outer.length
-    if min(li,lo)<=EPS or min(li,lo)/max(li,lo)<.65:
-        return None
-    reverse_outer = inner.area*outer.area<0
-    idx = outer.index(opts.max_wall_gap,reverse_outer)
-    rev = inner.index(opts.max_wall_gap)
+    inner,outer=(w2,w1) if abs(w1.area)>=abs(w2.area) else (w1,w2)
+    if not contains_bounds(outer.bbox,inner.bbox): return None
+    return ContourRelation(inner,outer,opts.max_wall_gap)
+
+
+def wall_adjacency(w1,w2,opts,relation=None):
+    if any(e.after.f is None for e in w1.moves+w2.moves): return None
+    rel=relation if relation is not None else contour_relation(w1,w2,opts)
+    if rel is None: return None
+    inner,outer=rel.inner,rel.outer
+    swapped=inner is w2
+    li,lo=inner.length,outer.length
+    if min(li,lo)<=EPS or min(li,lo)/max(li,lo)<.65: return None
+    idx=rel.index(oriented=True);rev=rel.index(outer=False)
     # Validate original vertices plus samples along long edges, independently
     # of zigzag pitch. This is cheaper than constructing a replacement path.
     def probes(points):
@@ -954,19 +974,17 @@ def wall_adjacency(w1,w2,opts):
             for i in range(count):
                 t=i/count
                 yield (p[0]+(q[0]-p[0])*t,p[1]+(q[1]-p[1])*t)
-    for pt in probes(inner.contour):
-        hit=idx.project(pt)
-        if not idx.inside(pt) or hit is None or not .02<=hit[0]<=opts.max_wall_gap:
+    for inside,hit in rel.probes(idx,probes(inner.contour)):
+        if not inside or hit is None or not .02<=hit[0]<=opts.max_wall_gap:
             return None
-    for pt in probes(idx.points):
-        hit=rev.project(pt)
-        if rev.inside(pt) or hit is None or not .02<=hit[0]<=opts.max_wall_gap:
+    for inside,hit in rel.probes(rev,probes(idx.points)):
+        if inside or hit is None or not .02<=hit[0]<=opts.max_wall_gap:
             return None
     return inner,outer,idx,rev,swapped
 
 
-def pair_geometry(w1,w2,opts,adj=None):
-    adj = adj if adj is not None else wall_adjacency(w1,w2,opts)
+def pair_geometry(w1,w2,opts,relation=None):
+    adj = wall_adjacency(w1,w2,opts,relation)
     if adj is None:
         return None
     inner,outer,index,reverse,swapped = adj
@@ -1059,9 +1077,30 @@ def chord_points(ev, opts, max_length=None):
         yield 1.,(ev.after.x,ev.after.y)
 
 
-def project_segment(p,a,b):
+@dataclass(frozen=True,slots=True)
+class MotionSegment:
+    a: tuple
+    b: tuple
+    za: float | None
+    zb: float | None
+    t0: float
+    t1: float
+    de: float
+
+
+def motion_segments(ev,opts,max_length=None):
+    """Chords of linear or circular motion with original progress, Z and E."""
+    a=(ev.before.x,ev.before.y); za=ev.before.z; t0=0.;de=ev.de
+    for t,b in chord_points(ev,opts,max_length):
+        zb=(ev.before.z+(ev.after.z-ev.before.z)*t
+            if None not in (ev.before.z,ev.after.z) else ev.after.z)
+        yield MotionSegment(a,b,za,zb,t0,t,de*(t-t0))
+        a,za,t0=b,zb,t
+
+
+def project_segment(p,a,b,length_squared=None):
     dx,dy=b[0]-a[0],b[1]-a[1]
-    d=dx*dx+dy*dy
+    d=dx*dx+dy*dy if length_squared is None else length_squared
     t=max(0.,min(1.,((p[0]-a[0])*dx+(p[1]-a[1])*dy)/d)) if d>EPS*EPS else 0.
     q=(a[0]+t*dx,a[1]+t*dy)
     return math.dist(p,q),q,t
@@ -1082,7 +1121,7 @@ class BeadMap:
     """Sparse spatial index of swept bead centrelines, with interpolated Z."""
     def __init__(self,cell):
         self.cell=max(.2,cell)
-        self.grid=defaultdict(list)
+        self.spatial=SegmentIndex(self.cell)
         self.beads=[]
         self.max_width=0.
         self.max_z=-math.inf
@@ -1094,32 +1133,16 @@ class BeadMap:
         self.max_z=max(self.max_z,za,zb)
         j=len(self.beads)
         self.beads.append(Bead(a,b,za,zb,width,feature,owner))
-        count=max(1,math.ceil(math.dist(a,b)/self.cell))
-        if count>100000:
-            raise GCodeError('Excessively long bead for spatial index')
-        for k in range(count):
-            t,u=k/count,(k+1)/count
-            x,y=a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t
-            X,Y=a[0]+(b[0]-a[0])*u,a[1]+(b[1]-a[1])*u
-            for ix in range(math.floor(min(x,X)/self.cell),math.floor(max(x,X)/self.cell)+1):
-                for iy in range(math.floor(min(y,Y)/self.cell),math.floor(max(y,Y)/self.cell)+1):
-                    bucket=self.grid[ix,iy]
-                    if not bucket or bucket[-1]!=j:
-                        bucket.append(j)
+        self.spatial.add(j,a,b)
 
     def near(self,p,radius,features=None,exclude=None):
-        x,y=p; cell=self.cell
-        seen=set()
-        for ix in range(math.floor((x-radius)/cell),math.floor((x+radius)/cell)+1):
-            for iy in range(math.floor((y-radius)/cell),math.floor((y+radius)/cell)+1):
-                for j in self.grid.get((ix,iy),()):
-                    if j in seen: continue
-                    seen.add(j)
-                    b=self.beads[j]
-                    if (features is not None and b.feature not in features) or (exclude is not None and b.owner==exclude): continue
-                    d,q,t=project_segment(p,b.a,b.b)
-                    if d<=radius+EPS:
-                        yield d,q,b.za+(b.zb-b.za)*t,b
+        x,y=p
+        for j in self.spatial.candidates((x-radius,y-radius),(x+radius,y+radius)):
+            b=self.beads[j]
+            if (features is not None and b.feature not in features) or (exclude is not None and b.owner==exclude): continue
+            d,q,t=project_segment(p,b.a,b.b)
+            if d<=radius+EPS:
+                yield d,q,b.za+(b.zb-b.za)*t,b
 
     def nearest(self,p,radius,features=None,exclude=None):
         if not self.beads: return None
@@ -1213,7 +1236,7 @@ class PrintPath:
 
 class LayerGeometry:
     def __init__(self,info,events,meta,opts):
-        self.info=info; self.events=events; self.paths=[]
+        self.info=info; self.events=events; self.paths=[]; self.relations={}
         self.map=BeadMap(max(opts.nozzle_diameter,opts.line_width)*2)
         self.outline=BeadMap(max(1.,opts.line_width*4))
         start=None; last=None; feature=None; width=opts.line_width; explicit_width=None; widths={}
@@ -1246,13 +1269,15 @@ class LayerGeometry:
         finish()
         for path in self.paths:
             for ev in path.moves:
-                a=(ev.before.x,ev.before.y); za=ev.before.z
-                for t,b in chord_points(ev,opts):
-                    zb=ev.before.z+(ev.after.z-ev.before.z)*t
-                    self.map.add(a,b,za,zb,path.move_width(ev),path.feature,path.ordinal)
-                    if path.feature in OUTER:
-                        self.outline.add(a,b,za,zb,path.move_width(ev),path.feature,path.ordinal)
-                    a,za=b,zb
+                for seg in motion_segments(ev,opts):
+                    args=(seg.a,seg.b,seg.za,seg.zb,path.move_width(ev),path.feature,path.ordinal)
+                    self.map.add(*args)
+                    if path.feature in OUTER: self.outline.add(*args)
+
+    def relation(self,p,q,opts):
+        key=tuple(sorted((p.ordinal,q.ordinal)))
+        if key not in self.relations: self.relations[key]=contour_relation(p,q,opts)
+        return self.relations[key]
 
     def number(self,opts,concentric):
         eligible=[p for p in self.paths if p.closed and (p.feature in INNER|OUTER or (concentric and p.feature in INFILL))]
@@ -1270,16 +1295,14 @@ class LayerGeometry:
                 if j<=p.ordinal or count<len(samples)*.60: continue
                 q=byid[j]
                 if p.feature in OUTER and q.feature in OUTER: continue
-                if not (contains_bounds(p.bbox,q.bbox) or contains_bounds(q.bbox,p.bbox)): continue
-                # Both sampled contours must be beside one another and nested,
-                # rather than merely enclosed by a large bounding rectangle.
-                inner,outer=(p,q) if abs(p.area)<abs(q.area) else (q,p)
-                index=outer.index(opts.max_wall_gap)
-                probes=resample(inner.contour,24)
-                if not all(index.inside(pt) for pt in probes): continue
-                if sum(index.project(pt) is not None and .015<=index.project(pt)[0]<=opts.max_wall_gap for pt in probes)<len(probes)*.9: continue
-                # Prevent a skipped intermediate ring becoming a graph edge.
-                ds=[index.project(pt)[0] for pt in probes if index.project(pt) is not None]
+                rel=self.relation(p,q,opts)
+                if rel is None: continue
+                # Numbering allows a less strict fit than zigzag pairing.
+                probes=resample(rel.inner.contour,24)
+                hits=list(rel.probes(rel.index(),probes))
+                if not all(inside for inside,_ in hits): continue
+                if sum(hit is not None and .015<=hit[0]<=opts.max_wall_gap for _,hit in hits)<len(probes)*.9: continue
+                ds=[hit[0] for _,hit in hits if hit is not None]
                 if not ds or sorted(ds)[len(ds)//2]>min(opts.max_wall_gap,(p.width+q.width)*.72): continue
                 graph[p.ordinal].add(j);graph[j].add(p.ordinal)
         unseen=set(byid)
@@ -1384,7 +1407,6 @@ class Piece:
     z: float
     de: float
     f: float | None
-    comment: str=''
 
 
 @dataclass
@@ -1395,7 +1417,8 @@ class MotionPlan:
     # Uniform planar-Z arc paths can preserve G2/G3.
     arc_uniform: dict[int,tuple[float,float]] = field(default_factory=dict)
     raised: bool=False
-    end_z: float | None=None
+    zaa_moves: int=0
+    local_caps: int=0
 
 
 class GeometryWriter(Writer):
@@ -1405,18 +1428,14 @@ class GeometryWriter(Writer):
         self.carried=0;self.lifts=0;self.zaa_moves=0;self.local_caps=0;self.rebuilt_wipes=0
         self.last_path=[]
         self.output_feature=None
-        self.output_width=None
         self.pending_layer_stamp=None
 
     def emit(self,raw,cmd=None):
         stripped=raw.strip();m=FEATURE.match(stripped)
         if m:
             self.output_feature=m[1].lower().rstrip(',').rstrip()
-            self.output_width=None
         elif LAYER.match(stripped) or END.match(stripped):
-            self.output_feature=None;self.output_width=None
-        m=WIDTH_HINT.match(stripped)
-        if m:self.output_width=float(m[1])
+            self.output_feature=None
         super().emit(raw,cmd)
         if self.pending_layer_stamp is not None and LAYER.match(stripped):
             marker=LAYER_STAMP+' '+fmt(self.pending_layer_stamp)+'\n'
@@ -1453,7 +1472,12 @@ class GeometryWriter(Writer):
             if h is not None:hits.append(h)
         return max(hits,default=None)
 
-    def travel_to(self,ev,p,z,feed,comment='',preserve_hop=False):
+    def limited_feed(self,feed,length,dz):
+        # F is the vector speed, not independent axis velocity.
+        if feed is None or abs(dz)<=.000001: return feed
+        return min(feed,self.opts.z_feed*math.hypot(length,dz)/abs(dz))
+
+    def travel_to(self,ev,p,z,feed,comment=''):
         s=self.state
         if None in (s.x,s.y,s.z,*p,z) or feed is None:
             self.raw(ev);return
@@ -1481,11 +1505,8 @@ class GeometryWriter(Writer):
                 and close(p[0],ev.after.x,.000001) and close(p[1],ev.after.y,.000001) and close(z0,ev.before.z,.000001) and close(z,ev.after.z,.000001)
                 and close(s.f,ev.before.f,.000001)):
             self.raw(ev);return
-        speed=feed
-        if not close(z0,z,.000001):
-            # F is the vector speed, not independent axis velocity.
-            speed=min(feed,self.opts.z_feed*math.hypot(length,z-z0)/abs(z-z0))
-            self.carried+=1
+        speed=self.limited_feed(feed,length,z-z0)
+        if not close(z0,z,.000001): self.carried+=1
         self.move(ev,x=p[0],y=p[1],z=z,feed=speed,comment=comment,code='G1' if ev.arc else ev.cmd.code)
         self.restore_feed(feed)
 
@@ -1508,13 +1529,12 @@ class GeometryWriter(Writer):
                     if close(self.state.z,ev.before.z,.000001) and not self.last_path:
                         self.raw(ev)
                     else:
-                        previous_t=0.
-                        for t,p in chord_points(ev,self.opts):
+                        for seg in motion_segments(ev,self.opts):
+                            p=seg.b
                             z=self.ground.ground(p,self.opts.line_width) if self.ground else None
                             self.move(ev,x=p[0],y=p[1],z=z if z is not None else self.state.z,
-                                      de=ev.de*(t-previous_t) if 'E' in c.args else None,feed=ev.after.f,
-                                      comment=c.comment if t==1 else '',code='G1')
-                            previous_t=t
+                                      de=seg.de if 'E' in c.args else None,feed=ev.after.f,
+                                      comment=c.comment if seg.t1==1 else '',code='G1')
                 continue
             if rebuild and ev.linear and ev.xylen<=EPS and not ev.wipe and 'E' not in c.args and ({'X','Y'}&c.args.keys()) and close(ev.before.z,ev.after.z):
                 self.restore_feed(ev.after.f)
@@ -1526,24 +1546,23 @@ class GeometryWriter(Writer):
                 # If no Z was commanded on this travel and an explicit hop was
                 # already issued, maintain the actual hop height until descent.
                 if hop and 'Z' not in c.args and self.state.z>z: z=self.state.z
-                self.travel_to(ev,p,z,ev.after.f,c.comment,hop)
+                self.travel_to(ev,p,z,ev.after.f,c.comment)
             elif ev.arc and 'E' not in c.args and not ev.wipe:
                 if ev.before.z is None or ev.after.z is None:
                     self.raw(ev);continue
                 # Preserve native travel arcs when their original path is clear;
                 # otherwise use bounded chords with the same intended Z profile.
-                hits=list(chord_points(ev,self.opts,max_length=min(.2,self.opts.max_segment_length)))
+                hits=list(motion_segments(ev,self.opts,max_length=min(.2,self.opts.max_segment_length)))
                 safe=close(self.state.x,ev.before.x,.000001) and close(self.state.y,ev.before.y,.000001) and close(self.state.z,ev.before.z,.000001)
                 if safe:
-                    for t,p in hits:
-                        crest=self.crest(p)
-                        intended=ev.before.z+(ev.after.z-ev.before.z)*t
-                        if crest is not None and crest+self.opts.clearance>intended and t<1:
+                    for seg in hits:
+                        crest=self.crest(seg.b)
+                        if crest is not None and crest+self.opts.clearance>seg.zb and seg.t1<1:
                             safe=False;break
                 if safe:self.raw(ev)
                 else:
-                    for t,p in hits:
-                        self.travel_to(ev,p,ev.before.z+(ev.after.z-ev.before.z)*t,ev.after.f,c.comment if t==1 else '',preserve_hop=True)
+                    for seg in hits:
+                        self.travel_to(ev,seg.b,seg.zb,ev.after.f,c.comment if seg.t1==1 else '')
             elif c.code in ('G0','G1') and 'Z' in c.args and not ev.xylen and 'E' not in c.args:
                 z=ev.after.z
                 if target_z is not None and not any(j>i for j in travels) and close(z,self.nominal,.002): z=target_z
@@ -1615,6 +1634,115 @@ def safe_lead(items,entry=False):
     return travel>=1 and (entry or abs(charge)<1e-5 and firm==0)
 
 
+@dataclass(frozen=True,slots=True)
+class PeriodicOffset:
+    amplitude: float=0.
+    frequency: float=0.
+    dx: float=0.
+    dy: float=0.
+    kind: str='sine'
+    phase: float=0.
+
+    def angle(self,p):
+        return self.frequency*(self.dx*p[0]+self.dy*p[1])+self.phase
+
+    def value(self,p,weight,v=None):
+        return self.amplitude*weight*(wave(self.kind,self.angle(p)) if v is None else v)
+
+    def cuts(self,a,b,length,opts):
+        if self.amplitude<=EPS or length<=EPS: return {}
+        angle=self.angle(a)
+        return adaptive_wave(self.kind,angle,self.angle(b)-angle,self.amplitude,length,opts)
+
+
+def sample_path(path,periodic,opts):
+    first=path.moves[0]
+    yield None,0.,(first.before.x,first.before.y),path.move_width(first),None
+    for ev in path.moves:
+        width=path.move_width(ev);count=0
+        step=min(opts.max_segment_length,max(.12,width*.5))
+        for seg in motion_segments(ev,opts,max_length=step):
+            a,b=seg.a,seg.b
+            length=math.dist(a,b);n=max(1,math.ceil(length/step))
+            cuts={j/n:None for j in range(1,n+1)}
+            cuts.update(periodic.cuts(a,b,length,opts))
+            count+=len(cuts)
+            if count>opts.max_segments: raise GCodeError('Excessive geometry segmentation')
+            for u,v in sorted(cuts.items()):
+                q=(a[0]+(b[0]-a[0])*u,a[1]+(b[1]-a[1])*u)
+                yield ev,seg.t0+(seg.t1-seg.t0)*u,q,width,v
+
+
+def compose_offsets(brick,wave,surface,height,upper):
+    """Surface corrections take precedence locally, including zero crossings."""
+    if surface is not None: return surface
+    if wave is None: return brick
+    return max(-.45*height,min(upper,brick+wave))
+
+
+def deposition_ratio(z,nominal,height,width,ground,supported):
+    """Bead-area ratio for the local gap, shared independently of mode."""
+    if ground is None and not supported: return 1.
+    gap=z-(ground if ground is not None else nominal-height)
+    return section_area(max(.25*height,min(1.75*height,gap)),width)/section_area(height,width)
+
+
+def limit_heights(points,targets,z):
+    """Attenuate signed offsets near caps, respecting the deposition floor."""
+    pos=[max(0.,zz-z) for zz,_ in targets];neg=[max(0.,z-zz) for zz,_ in targets]
+    distances=[math.dist(a,b)*.5 for a,b in zip(points,points[1:])]
+    for values in (pos,neg):
+        for i,d in enumerate(distances,1): values[i]=min(values[i],values[i-1]+d)
+        for i in range(len(distances)-1,-1,-1): values[i]=min(values[i],values[i+1]+distances[i])
+    return [max(floor,z+a-b) for (_,floor),a,b in zip(targets,pos,neg)]
+
+
+def build_motion_plan(plan,periodic,surface_at,target,factor,raised):
+    """Compose local offsets, limit heights and meter extrusion on one sample stream."""
+    path=plan.path; o=path.opts; z=path.nominal
+    samples=list(sample_path(path,periodic,o))
+    points=[p for _,_,p,_,_ in samples]
+    surface=[surface_at(p,width) for _,_,p,width,_ in samples] if surface_at else [None]*len(samples)
+    weights=wave_weights(points,surface,max(o.nozzle_diameter,path.width),path.closed) if periodic.amplitude>EPS and surface_at else [1.]*len(samples)
+    targets=[target(p,width,v,offset,weight) for (_,_,p,width,v),offset,weight in zip(samples,surface,weights)]
+    heights=limit_heights(points,targets,z)
+    plan.start_z=last_z=heights[0]
+    rows=zip(samples,heights,surface)
+    next(rows)
+    for source,group in groupby(rows,key=lambda row:row[0][0]):
+        a=(source.before.x,source.before.y);width=path.move_width(source)
+        p0=a;z0=last_z;t0=0.;pieces=[];zaa_changed=False
+        for (_,t,p,_,_),zz,offset in group:
+            zaa_changed|=offset is not None and abs(zz-z)>.002
+            d=math.dist(p0,p)
+            if d<=EPS: continue
+            middle=((p0[0]+p[0])/2,(p0[1]+p[1])/2)
+            de=source.de*(t-t0)*math.hypot(d,zz-z0)/d*factor(middle,(z0+zz)/2,width)
+            pieces.append(Piece(p,zz,de,source.after.f))
+            t0=t;p0=p;z0=zz
+        if not pieces:continue
+        uniform=all(close(p.z,last_z,.000002) for p in pieces)
+        total=sum(p.de for p in pieces)
+        if uniform and close(last_z,z,.000002) and close(total,source.de,.000002):
+            pass
+        elif source.arc and uniform:
+            plan.arc_uniform[source.line]=(last_z,total)
+        else:
+            plan.moves[source.line]=compact_pieces(a,last_z,pieces,o)
+        last_z=pieces[-1].z
+        plan.raised|=any(p.z>z+.002 for p in pieces)
+        plan.zaa_moves+=zaa_changed
+        if raised and any(close(p.z,z,.002) for p in pieces): plan.local_caps+=1
+    return plan
+
+
+def emit_piece(writer,ev,piece,width,feature,comment='',start=None):
+    a=(writer.state.x,writer.state.y);za=writer.state.z
+    f=writer.limited_feed(piece.f,math.dist(a,piece.p),piece.z-za)
+    writer.move(ev,x=piece.p[0],y=piece.p[1],z=piece.z,de=piece.de,feed=f,comment=comment,code='G1')
+    writer.record(a if start is None else start,piece.p,za,writer.state.z,width,feature)
+
+
 class ComposedProcessor:
     def __init__(self,writer,meta,opts):
         self.w=writer; self.meta=meta; self.o=opts
@@ -1640,17 +1768,22 @@ class ComposedProcessor:
 
     def wave_spec(self,path,layer):
         o=self.o;f=path.feature
+        distance=min(self.ord[layer.index]-1,len(self.printable)-self.ord[layer.index])
+        taper=min(1.,distance*o.max_step_size)
         if 'interlocking-infill' in self.modes and f in INFILL:
-            return o.infill_amplitude,o.infill_frequency,DIRECTIONS[o.infill_direction],o.infill_function,0.
+            return PeriodicOffset(min(o.infill_amplitude*taper,layer.height*.45),o.infill_frequency,
+                                  *DIRECTIONS[o.infill_direction],o.infill_function)
         if 'interlocking-perimeters' in self.modes and f in INNER|OUTER:
-            return o.wall_amplitude,o.wall_frequency,DIRECTIONS[o.wall_direction],o.perimeter_function,((path.rank or path.ordinal)%2)*math.pi/2 if o.alternate_loops else 0.
+            phase=((path.rank or path.ordinal)%2)*math.pi/2 if o.alternate_loops else 0.
+            return PeriodicOffset(min(o.wall_amplitude*taper,layer.height*.45),o.wall_frequency,
+                                  *DIRECTIONS[o.wall_direction],o.perimeter_function,phase)
         return None
 
     def plan(self,path,cur,prev,nxt,field,enabled,vertical=False,disable_raise=False):
         o=self.o; l=cur.info; f=path.feature; z=l.z; h=l.height
         # A passthrough plan represents the real incoming path, including
         # sloped moves and already staggered, constant-height perimeters.
-        plan=MotionPlan(path,path.moves[0].before.z,end_z=path.moves[-1].after.z)
+        plan=MotionPlan(path,path.moves[0].before.z)
         if not enabled or path.protected:return plan
         brick=self.brick and not vertical and path.rank is not None and not path.anchor and (f in INNER or self.concentric and f in INFILL)
         raised=brick and path.rank%2==1 and not disable_raise
@@ -1660,115 +1793,46 @@ class ComposedProcessor:
         if not (brick or spec or zaa or meter): return plan
         # Last/first selected layers are not special global multipliers; local
         # overlap above and actual thickness below determine the deposited area.
-        amplitude=0.;kind='sine';dx=dy=freq=phase=0.
-        if spec:
-            amp,freq,(dx,dy),kind,phase=spec
-            distance=min(self.ord[l.index]-1,len(self.printable)-self.ord[l.index])
-            taper=min(1.,distance*o.max_step_size)
-            amplitude=min(amp*taper,h*.45)
+        periodic=spec or PeriodicOffset()
+        amplitude=periodic.amplitude
+        next_selected=nxt is not None and self.selected(nxt.info.index)
+        allowed=INNER | (INFILL if self.concentric and f in INFILL else set())
+        if f in OUTER: allowed=OUTER
+        if f in INFILL and not brick: allowed=INFILL
         def is_supported(p,width):
             return prev is None or prev.map.covered(p,width)
         def can_raise(p,width):
-            if nxt is None or not self.selected(nxt.info.index) or not is_supported(p,width): return False
-            allowed=INNER | (INFILL if self.concentric and f in INFILL else set())
-            if f in OUTER: allowed=OUTER
-            if f in INFILL and not brick: allowed=INFILL
+            if not next_selected or not is_supported(p,width): return False
             if not nxt.map.covered(p,width,allowed): return False
             if nxt.map.covered(p,width,TOP|SUPPORT|{'bridge infill','bottom surface'}): return False
             if cur.map.nearest(p,(width+o.nozzle_diameter)*.75,SUPPORT) is not None: return False
             return True
-        surface_enabled=zaa and not raised and nxt is not None and self.selected(nxt.info.index)
-        def surface_at(p,width):
-            return field.offset(p,width) if surface_enabled else None
+        surface_at=field.offset if zaa and not raised and next_selected else None
         def target(p,width,wave_val,surface,weight):
-            off=0.
             # Existing non-planar paths form fixed geometry in this pass.
             # Keep the original height wherever their swept bead would overlap.
             if self.fixed_owners and any(b.owner in self.fixed_owners and abs(zz-z)>.002 and d<(.5*o.nozzle_diameter+.5*b.width) for d,_,zz,b in cur.map.near(p,max(width,o.nozzle_diameter)+cur.map.max_width*.5)):
                 return z,z
             supported=can_raise(p,width) if raised or amplitude>EPS else False
-            if raised and supported: off=min(h,nxt.info.height)*.5
+            upper=.5*min(h,nxt.info.height) if supported else 0.
+            brick_offset=upper if raised and supported else 0.
+            wave_offset=periodic.value(p,weight,wave_val) if amplitude>EPS and supported and surface is None else None
             if surface is not None:
-                # A zero-valued correction still belongs to the ZAA region.
-                off=surface if is_supported(p,width) else 0.
-                if cur.map.nearest(p,(width+o.nozzle_diameter)*.75,SUPPORT): off=0.
-            elif amplitude>EPS and supported:
-                v=wave(kind,freq*(dx*p[0]+dy*p[1])+phase) if wave_val is None else wave_val
-                # Never stack two offsets outside the adjacent layer's gap.
-                off=max(-.45*h,min(0. if disable_raise else .5*min(h,nxt.info.height),off+amplitude*weight*v))
+                surface=surface if is_supported(p,width) else 0.
+                if cur.map.nearest(p,(width+o.nozzle_diameter)*.75,SUPPORT): surface=0.
+            off=compose_offsets(brick_offset,wave_offset,surface,h,0. if disable_raise else upper)
             ground=self.prev_output.ground(p,width) if self.prev_output else None
             floor=max(0.,ground+.30*h) if ground is not None else 0.
             return max(floor,0.,min(z+.5*h,z+off)),floor
         def factor(p,zz,width):
-            if not (brick or zaa or spec or meter) or f=='ironing': return 1.
+            if f=='ironing': return 1.
             ground=self.prev_output.ground(p,width) if self.prev_output else None
-            gap=zz-(ground if ground is not None else (z-h))
-            ratio=section_area(max(.25*h,min(1.75*h,gap)),width)/section_area(h,width) if ground is not None or prev is None or is_supported(p,width) else 1.
+            ratio=deposition_ratio(zz,z,h,width,ground,ground is not None or prev is None or is_supported(p,width))
             if brick and (abs(zz-z)>EPS or abs(ratio-1)>EPS):
                 ratio*=o.extrusion_multiplier if o.extrusion_multiplier is not None else automatic_flow(h,width,o.nozzle_diameter,o.extra_flow)
             return ratio
-        first=path.moves[0].before; current=(first.x,first.y)
-        first_width=path.move_width(path.moves[0])
-        # Sample the original geometry before deciding local precedence.
-        raw_samples=[(None,0.,current,first_width,None)]
-        for ev in path.moves:
-            width=path.move_width(ev); old=(ev.before.x,ev.before.y);last_t=0.;count=0
-            step=min(o.max_segment_length,max(.12,width*.5))
-            for t,p in chord_points(ev,o,max_length=step):
-                length=math.dist(old,p);n=max(1,math.ceil(length/step))
-                cuts={j/n:None for j in range(1,n+1)}
-                if amplitude>EPS and length>EPS:
-                    angle0=freq*(dx*old[0]+dy*old[1])+phase;angle1=freq*(dx*p[0]+dy*p[1])+phase
-                    cuts.update(adaptive_wave(kind,angle0,angle1-angle0,amplitude,length,o))
-                count+=len(cuts)
-                if count>o.max_segments: raise GCodeError('Excessive geometry segmentation')
-                for u,v in sorted(cuts.items()):
-                    q=(old[0]+(p[0]-old[0])*u,old[1]+(p[1]-old[1])*u)
-                    raw_samples.append((ev,last_t+(t-last_t)*u,q,width,v))
-                last_t=t;old=p
-        surface=[surface_at(p,width) for _,_,p,width,_ in raw_samples]
-        weights=wave_weights([r[2] for r in raw_samples],surface,
-                             max(o.nozzle_diameter,path.width),path.closed) if amplitude>EPS and surface_enabled else [1.]*len(raw_samples)
-        # Smooth the resulting offsets across source-move boundaries, without
-        # extending either transformation beyond its geometrically eligible area.
-        samples=[]
-        for (ev,t,p,width,v),offset,weight in zip(raw_samples,surface,weights):
-            zz,floor=target(p,width,v,offset,weight)
-            samples.append((ev,t,p,zz,floor))
-        pos=[max(0.,v[3]-z) for v in samples];neg=[max(0.,z-v[3]) for v in samples]
-        # Only decrease the magnitude of an offset near a local cap, rather
-        # than extending the raised material into an uncovered region.
-        distances=[math.dist(a[2],b[2])*.5 for a,b in zip(samples,samples[1:])]
-        for values in (pos,neg):
-            for i,d in enumerate(distances,1): values[i]=min(values[i],values[i-1]+d)
-            for i in range(len(distances)-1,-1,-1): values[i]=min(values[i],values[i+1]+distances[i])
-        heights=[max(v[4],z+a-b) for v,a,b in zip(samples,pos,neg)]
-        plan.start_z=heights[0];last_z=heights[0]
-        for ev,group in groupby(range(1,len(samples)),key=lambda i:samples[i][0].line):
-            indexes=list(group);source=samples[indexes[0]][0];width=path.move_width(source)
-            a=(source.before.x,source.before.y);p0=a;z0=last_z;t0=0.;pieces=[]
-            for i in indexes:
-                _,t,p,_,_=samples[i];zz=heights[i]
-                d=math.dist(p0,p)
-                if d<=EPS:continue
-                middle=((p0[0]+p[0])/2,(p0[1]+p[1])/2)
-                de=source.de*(t-t0)*math.hypot(d,zz-z0)/d*factor(middle,(z0+zz)/2,width)
-                pieces.append(Piece(p,zz,de,source.after.f))
-                t0=t;p0=p;z0=zz
-            if not pieces:continue
-            uniform=all(close(p.z,last_z,.000002) for p in pieces)
-            total=sum(p.de for p in pieces)
-            if uniform and close(last_z,z,.000002) and close(total,source.de,.000002):
-                pass
-            elif source.arc and uniform:
-                plan.arc_uniform[source.line]=(last_z,total)
-            else:
-                plan.moves[source.line]=compact_pieces(a,last_z,pieces,o)
-            last_z=pieces[-1].z
-            plan.raised|=any(p.z>z+.002 for p in pieces)
-            if surface_enabled and any(surface[i] is not None and abs(heights[i]-z)>.002 for i in indexes): self.w.zaa_moves+=1
-            if raised and any(close(p.z,z,.002) for p in pieces): self.w.local_caps+=1
-        plan.end_z=last_z
+        plan=build_motion_plan(plan,periodic,surface_at,target,factor,raised)
+        self.w.zaa_moves+=plan.zaa_moves;self.w.local_caps+=plan.local_caps
         return plan
 
     def emit_plan(self,plan):
@@ -1778,7 +1842,7 @@ class ComposedProcessor:
         for ev in path.events:
             if not ev.deposits:
                 w.raw(ev);continue
-            a=(w.state.x,w.state.y); za=w.state.z
+            a=(w.state.x,w.state.y);width=path.move_width(ev)
             if ev.line in plan.arc_uniform:
                 z,de=plan.arc_uniform[ev.line];w.z_to(z,ev.after.f)
                 args=dict(ev.cmd.args)
@@ -1789,24 +1853,17 @@ class ComposedProcessor:
                 w.generated_line(ev.cmd.code,args,ev.cmd.comment)
                 w.e_residual=desired-(w.state.e-old_e)
                 w.modified+=1
-                for t,p in chord_points(ev,self.o):
-                    w.record(a,p,z,z,path.move_width(ev),path.feature);a=p
             elif ev.line in plan.moves:
                 pieces=plan.moves[ev.line]
                 for i,p in enumerate(pieces):
-                    a=(w.state.x,w.state.y);za=w.state.z
-                    d=math.dist(a,p.p);f=p.f
-                    if f is not None and not close(za,p.z,.000001):
-                        f=min(f,self.o.z_feed*math.hypot(d,p.z-za)/abs(p.z-za))
-                    w.move(ev,x=p.p[0],y=p.p[1],z=p.z,de=p.de,feed=f,comment=ev.cmd.comment if i==len(pieces)-1 else '',code='G1')
-                    w.record(a,p.p,za,w.state.z,path.move_width(ev),path.feature)
+                    emit_piece(w,ev,p,width,path.feature,ev.cmd.comment if i==len(pieces)-1 else '')
                 w.restore_feed(ev.after.f);w.modified+=1
+                continue
             else:
-                w.raw(ev)
-                za=ev.before.z
-                for t,p in chord_points(ev,self.o):
-                    zb=ev.before.z+(ev.after.z-ev.before.z)*t
-                    w.record(a,p,za,zb,path.move_width(ev),path.feature);a,za=p,zb
+                z=None;w.raw(ev)
+            for seg in motion_segments(ev,self.o):
+                w.record(a,seg.b,seg.za if z is None else z,seg.zb if z is None else z,width,path.feature)
+                a=seg.b
 
     def zigzag(self,a,b,geometry,lead):
         w=self.w;pts=geometry.path();moves=a.moves+b.moves
@@ -1821,8 +1878,7 @@ class ComposedProcessor:
         for p,q in zip(pts,pts[1:]):
             d=math.dist(p,q)
             if d>EPS:
-                w.move(ev,x=q[0],y=q[1],de=d*rate,feed=speed,code='G1')
-                w.record(p,q,w.nominal,w.nominal,(a.width+b.width)/2,a.feature)
+                emit_piece(w,ev,Piece(q,w.nominal,d*rate,speed),(a.width+b.width)/2,a.feature,start=p)
         # Replay the balanced original retract/wipe/travel/prime against the
         # replacement contour to reach the original second exit seam.
         w.gap(lead,w.nominal,b.points[-1],rebuild=True)
@@ -1855,7 +1911,8 @@ class ComposedProcessor:
                 elif i%2!=self.ord[l.index]%2: continue
                 lead=cur.events[a.end:b.start]
                 if not safe_lead(lead): continue
-                geom=pair_geometry(a,b,o)
+                rel=cur.relation(a,b,o)
+                geom=pair_geometry(a,b,o,rel) if rel is not None else None
                 if geom:
                     pairs[i]=geom;used.update((i,i+1))
                 else:w.skipped_pairs+=1
@@ -2127,7 +2184,7 @@ def process_text(path,destination,opts):
                 for ev in gap:writer.raw(ev)
                 # Drop event buffers and cached paths of the preceding layer;
                 # only its source footprint/outline is needed by ZAA/coverage.
-                cur.events=[];cur.paths=[]
+                cur.events=[];cur.paths=[];cur.relations.clear()
                 prev,cur=cur,nxt
             writer.flush()
         return writer,len(processor.printable)
